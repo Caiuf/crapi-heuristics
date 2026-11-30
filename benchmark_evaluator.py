@@ -1,17 +1,27 @@
+from typing import Optional
 import numpy as np
 import pandas as pd
 from sklearn.metrics import confusion_matrix, precision_score, recall_score, f1_score
 from mock_generator import generate_labeled_crapi_dataset
 from core_engine import APIHeuristicEngine
+from zscore_detector import ZScoreVolumetricDetector
 
-def evaluate_mode(df: pd.DataFrame, mode: str = "full") -> dict:
+def evaluate_mode(
+    df: pd.DataFrame,
+    mode: str = "full",
+    volumetric_overrides: Optional[dict] = None
+) -> dict:
     """
     Executa a bateria de avaliação sob 3 modos para o Estudo de Ablação:
     - 'volumetric_only': Apenas 1ª Barreira (Hard Cap + BOLA + Modified Z-Score)
     - 'payload_only': Apenas 2ª Barreira (JSON Schema + Regex Scoring + Entropia)
     - 'full': Pipeline completo integrado (Fail-Fast)
+    Opcionalmente recebe 'volumetric_overrides' para reproduzir o estudo de calibração do Piso MAD.
     """
     engine = APIHeuristicEngine()
+    if volumetric_overrides:
+        engine.volumetric_engine = ZScoreVolumetricDetector(**volumetric_overrides)
+
     y_true = df["y_true"].to_numpy()
     y_pred = []
     latencies_ms = []
@@ -94,6 +104,23 @@ def evaluate_mode(df: pd.DataFrame, mode: str = "full") -> dict:
 if __name__ == "__main__":
     print("Gerando Dataset Rotulado da crAPI (1.000 requisições)...")
     dataset_df = generate_labeled_crapi_dataset()
+
+    print("\n======================================================================")
+    print("0. CALIBRAÇÃO ESTATÍSTICA (IMPACTO DO PISO MAD, WARM-UP E DELTA MÍNIMO)")
+    print("======================================================================")
+    calibration_configs = [
+        ("Exp1a_Classico_Ingenuo(mad=0,d=0,w=2)", {"min_mad": 0.0, "min_spike_delta": 0, "min_warmup_samples": 2}),
+        ("Exp1b_Sem_Piso_MAD(mad=0,d=0,w=6)", {"min_mad": 0.0, "min_spike_delta": 0, "min_warmup_samples": 6}),
+        ("Exp2_Calibrado(mad=2.5,d=12,w=6)", None),
+    ]
+    calibration_results = []
+    for label, overrides in calibration_configs:
+        metrics = evaluate_mode(dataset_df, mode="full", volumetric_overrides=overrides)
+        row_out = {k: v for k, v in metrics.items() if k != "y_pred"}
+        row_out["mode"] = label
+        calibration_results.append(row_out)
+
+    print(pd.DataFrame(calibration_results).to_string(index=False))
 
     print("\n======================================================================")
     print("1. ESTUDO DE ABLAÇÃO (COMPARATIVO DE CAMADAS HEURÍSTICAS)")

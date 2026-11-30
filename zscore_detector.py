@@ -35,14 +35,12 @@ class ZScoreVolumetricDetector:
         self.auth_hard_cap = auth_hard_cap
         self.bola_unique_uri_cap = bola_unique_uri_cap
 
-        self.history: dict[str, deque[int]] = {}
-        self.realtime_timestamps: dict[str, deque[datetime]] = {}
-        self.realtime_uris: dict[str, dict[str, datetime]] = {}
-
         self.max_tracked_ips = max_tracked_ips
         self.history: OrderedDict[str, deque[int]] = OrderedDict()
         self.realtime_timestamps: OrderedDict[str, deque[datetime]] = OrderedDict()
-        self.realtime_uris: OrderedDict[str, dict[str, datetime]] = OrderedDict()
+        self.realtime_uris: OrderedDict[str, OrderedDict[str, datetime]] = OrderedDict()
+        self._streaming_window_start: OrderedDict[str, datetime] = OrderedDict()
+        self._streaming_window_count: OrderedDict[str, int] = OrderedDict()
 
     def _touch_ip_lru(self, ip: str) -> None:
         if ip in self.history:
@@ -52,6 +50,8 @@ class ZScoreVolumetricDetector:
                 oldest_ip, _ = self.history.popitem(last=False)
                 self.realtime_timestamps.pop(oldest_ip, None)
                 self.realtime_uris.pop(oldest_ip, None)
+                self._streaming_window_start.pop(oldest_ip, None)
+                self._streaming_window_count.pop(oldest_ip, None)
             self.history[ip] = deque(maxlen=self.window_size)
 
     def _is_sensitive_endpoint(self, endpoint: str) -> bool:
@@ -59,9 +59,10 @@ class ZScoreVolumetricDetector:
         return any(kw in endpoint.lower() for kw in sensitive_keywords)
 
     def register_and_count_streaming(self, ip: str, timestamp: datetime, endpoint: str) -> tuple[int, int]:
+        self._touch_ip_lru(ip)
         if ip not in self.realtime_timestamps:
             self.realtime_timestamps[ip] = deque()
-            self.realtime_uris[ip] = {}
+            self.realtime_uris[ip] = OrderedDict()
 
         cutoff = timestamp - timedelta(seconds=60)
 
@@ -71,9 +72,14 @@ class ZScoreVolumetricDetector:
         ts_deque.append(timestamp)
 
         uri_map = self.realtime_uris[ip]
-        expired_uris = [u for u, t in uri_map.items() if t < cutoff]
-        for u in expired_uris:
-            del uri_map[u]
+        while uri_map:
+            oldest_uri, oldest_ts = next(iter(uri_map.items()))
+            if oldest_ts < cutoff:
+                uri_map.popitem(last=False)
+            else:
+                break
+        if endpoint in uri_map:
+            uri_map.move_to_end(endpoint)
         uri_map[endpoint] = timestamp
 
         return len(ts_deque), len(uri_map)
@@ -86,12 +92,19 @@ class ZScoreVolumetricDetector:
         timestamp: Optional[datetime] = None,
         unique_uris_count: int = 1
     ) -> dict:
-        if current_req_count is None:
-            ts = timestamp or datetime.now()
-            current_req_count, unique_uris_count = self.register_and_count_streaming(ip, ts, endpoint)
+        streaming_mode = current_req_count is None
+        ts = timestamp or datetime.now() if streaming_mode else None
 
-        if ip not in self.history:
-            self.history[ip] = deque(maxlen=self.window_size)
+        if streaming_mode:
+            current_req_count, unique_uris_count = self.register_and_count_streaming(ip, ts, endpoint)
+            win_start = self._streaming_window_start.get(ip)
+            if win_start is None:
+                self._streaming_window_start[ip] = ts
+                self._streaming_window_count[ip] = 0
+            elif ts - win_start >= timedelta(seconds=60):
+                self.history[ip].append(self._streaming_window_count.get(ip, 0))
+                self._streaming_window_start[ip] = ts
+                self._streaming_window_count[ip] = 0
 
         # SUBCAMADA V1: Hard Limit Estático (Ativo desde a 1ª requisição - evita Cold Start Poisoning)
         hard_cap = self.auth_hard_cap if self._is_sensitive_endpoint(endpoint) else self.general_hard_cap
@@ -110,10 +123,16 @@ class ZScoreVolumetricDetector:
                 "reason": f"Possível Enumeração BOLA/IDOR: {unique_uris_count} recursos distintos acessados em 1 min (limite: {self.bola_unique_uri_cap})"
             }
 
+        # Mantém o estado do IP sob política LRU O(1) limitada a max_tracked_ips
+        self._touch_ip_lru(ip)
+
         # SUBCAMADA V3: Modified Z-Score Calibrado com MAD Floor e Delta Mínimo
         ip_history = self.history[ip]
         if len(ip_history) < self.min_warmup_samples:
-            ip_history.append(current_req_count)
+            if streaming_mode:
+                self._streaming_window_count[ip] = self._streaming_window_count.get(ip, 0) + 1
+            else:
+                ip_history.append(current_req_count)
             return {
                 "is_anomalous": False,
                 "z_score": 0.0,
@@ -127,18 +146,24 @@ class ZScoreVolumetricDetector:
         # Aplica o Piso de Dispersão (MAD Floor) para evitar divisão por variância residual em contagens discretas
         effective_mad = max(raw_mad, self.min_mad)
         delta = current_req_count - median
-        modified_z_score = 0.6745 * delta / effective_mad
+        if effective_mad == 0.0:
+            modified_z_score = float("inf") if delta > 0 else 0.0
+        else:
+            modified_z_score = 0.6745 * delta / effective_mad
 
         # Só considera anomalia dinâmica se superar o Z-Score limiar E o delta mínimo absoluto de requisições
         is_anomalous = bool(modified_z_score > self.threshold and delta >= self.min_spike_delta)
 
         # Atualiza a janela deslizante apenas com tráfego normal validado
         if not is_anomalous:
-            ip_history.append(current_req_count)
+            if streaming_mode:
+                self._streaming_window_count[ip] = self._streaming_window_count.get(ip, 0) + 1
+            else:
+                ip_history.append(current_req_count)
 
         return {
             "is_anomalous": is_anomalous,
-            "z_score": round(modified_z_score, 2),
+            "z_score": round(modified_z_score, 2) if np.isfinite(modified_z_score) else modified_z_score,
             "reason": (
                 f"Modified Z-Score {modified_z_score:.2f} excedeu limiar {self.threshold} "
                 f"(Atual={current_req_count}, Mediana={median:.1f}, MAD_Efetivo={effective_mad:.1f})"

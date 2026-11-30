@@ -58,10 +58,10 @@ class PayloadAnomalyDetector:
             (
                 "sql_dml_and_probing",
                 re.compile(
-                    r"(?i)\b(?:select\s+[^;]{1,200}?\s+from|insert\s+into|update\s+\w+\s+set|delete\s+from|drop\s+(?:table|database)|"
-                    r"order\s+by\s+\d+|group\s+by\s+\d+|information_schema|pg_sleep|waitfor\s+delay|"
+                    r"(?i)\b(?:select\s+[^;]{1,200}?\s+from\b|insert\s+into\b|update\s+\w+\s+set\b|delete\s+from\b|drop\s+(?:table|database)\b|"
+                    r"order\s+by\s+\d+\b|group\s+by\s+\d+\b|information_schema\b|pg_sleep\b|waitfor\s+delay\b|"
                     r"sleep\s*\(\s*\d+|benchmark\s*\(|extractvalue\s*\(|updatexml\s*\(|"
-                    r"case\s+when\b|char\s*\(\s*\d+|concat\s*\(|cast\s*\([^;()]{1,120}?\s+as\s+|convert\s*\()\b"
+                    r"case\s+when\b|char\s*\(\s*\d+|concat\s*\(|cast\s*\([^;()]{1,120}?\s+as\s+|convert\s*\()"
                 ),
                 4
             ),
@@ -134,6 +134,16 @@ class PayloadAnomalyDetector:
         specials = sum(1 for ch in s if ch in "'\";--/*<>()%=&$#{}\\[]|`")
         return specials / len(s)
 
+    def _check_max_depth(self, obj: Any, depth: int = 0) -> None:
+        if depth > self.max_depth:
+            raise ValueError(f"Profundidade máxima de JSON excedida (> {self.max_depth})")
+        if isinstance(obj, dict):
+            for v in obj.values():
+                self._check_max_depth(v, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj:
+                self._check_max_depth(item, depth + 1)
+
     def analyze_payload(
         self,
         payload_str: Optional[str],
@@ -151,6 +161,17 @@ class PayloadAnomalyDetector:
                 payload_dict = json.loads(raw_body)
             except json.JSONDecodeError:
                 return {"is_anomalous": True, "score": 10, "reason": "JSON Malformado"}
+            except RecursionError:
+                return {
+                    "is_anomalous": True,
+                    "score": 10,
+                    "reason": f"Profundidade máxima de JSON excedida (> {self.max_depth})"
+                }
+
+            try:
+                self._check_max_depth(payload_dict)
+            except ValueError as e:
+                return {"is_anomalous": True, "score": 10, "reason": str(e)}
 
             if endpoint_type in self.validators:
                 validator = self.validators[endpoint_type]
