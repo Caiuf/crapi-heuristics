@@ -15,7 +15,7 @@ As requisições passam por duas barreiras sequenciais em funil (`APIHeuristicEn
 * **Subcamada V2 (Cardinalidade de URIs — BOLA/IDOR):** Monitora o número de URIs/IDs distintos acessados por um mesmo IP em janela deslizante de 60 segundos com expiração $O(1)$ amortizado via `OrderedDict` (limite padrão: `20`), mitigando enumeração de objetos (*OWASP API1*).
 * **Subcamada V3 (*Modified Z-Score* com Piso MAD e LRU $O(1)$):** Mantém janela deslizante (`window_size=12`, *warm-up* de `6` amostras) por IP sob política de descarte **LRU $O(1)$** limitada a `max_tracked_ips=10000` (proteção contra exaustão de memória por *IP Spoofing*), usando Mediana e Desvio Absoluto Mediano (MAD) com piso de dispersão (`min_mad=2.5`) e delta mínimo absoluto (`min_spike_delta=12`):
 
-$$M_i = \frac{0.6745 \cdot (x_i - \tilde{X})}{\max(\text{MAD}, \text{min\_mad})}$$
+$$M_i = \frac{0.6745 \cdot (x_i - \tilde{X})}{\max(\text{MAD}, \text{min-mad})}$$
 
 ### 2ª Barreira — Módulo Estrutural, Léxico e de Entropia (`payload_detector.py`)
 * **Subcamada P0 (Limites Estruturais / Anti-Parser DoS):** Bloqueio imediato por tamanho máximo (`max_bytes=32768`), JSON malformado, captura de `RecursionError` no `json.loads()` e verificação prévia de profundidade máxima de aninhamento (`max_depth=8`), mitigando *JSON Bombs*.
